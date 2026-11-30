@@ -7,6 +7,7 @@ import android.os.SystemClock;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 
@@ -21,7 +22,7 @@ public class YlAccessibilityService extends AccessibilityService {
     private long lastScanTs = 0;
     private static final long SCAN_THROTTLE_MS = 120;
 
-    /** 最近前台包名/房间(Activity 类名), 供控制台展示与同房上限判定 */
+    /** 最近前台包名/房间(Activity 类名), 供控制台展示和直播间识别 */
     public static volatile String fgPkg = "";
     public static volatile String currentRoom = "douyin";
     /** 当前直播间主播名(同房身份, 所有直播间共用同一个 Activity 类名, 不能用类名作房间 key) */
@@ -259,13 +260,12 @@ public class YlAccessibilityService extends AccessibilityService {
         List<AccessibilityNodeInfo> roots = targetRoots(bot);
         if (roots.isEmpty()) return;
         AccessibilityNodeInfo top = roots.get(0);
-        if (handleMonthlyPaymentCoupon(bot, top, session)) return;
-        if (handleGroupShare(bot, top, session)) return;
-        if (handleWatchHistory(bot, top, session, now)) return;
-
         String room0 = (currentHost != null && !currentHost.isEmpty()) ? currentHost : currentRoom;
         if (room0 == null || room0.isEmpty()) room0 = "douyin";
         final String room = room0;
+        if (handleLivePromotionPanel(bot, top, session, room)) return;
+        if (handleGroupShare(bot, top, session)) return;
+        if (handleWatchHistory(bot, top, session, now)) return;
         // 商品逃逸仅限直播间上下文(视频流里也有商品卡 tv_title, back() 会退出应用)
         boolean inLiveContext = currentRoom != null
                 && currentRoom.toLowerCase(java.util.Locale.ROOT).contains("live");
@@ -316,6 +316,8 @@ public class YlAccessibilityService extends AccessibilityService {
                           boolean topRoot, long session) {
         final int window = root.getWindowId();
         boolean navigationCheck = navigationCheckSession == session;
+        GroupShareAttempt share = groupShare;
+        boolean checkingShare = share != null && share.submitted && share.session == session;
         if (!navigationCheck && groupPanelPending(System.currentTimeMillis())) {
             maybeOcrH5Dialog(room, false, false, window, 0);
             return;
@@ -358,7 +360,7 @@ public class YlAccessibilityService extends AccessibilityService {
             boolean isButton = n.getClassName() != null && n.getClassName().toString().contains("Button");
             if (isCouponCanvas(n, screenR)) couponCanvas = n;
 
-            // 主播名 => 直播间身份(同房上限按主播名计, 换房自动归零)
+            // 主播名 => 直播间身份，用于区分主播与福袋轮次
             if (viewId != null && viewId.endsWith(":id/user_name") && n.isVisibleToUser()
                     && text != null && text.length() > 0) {
                 Rect hostBounds = new Rect();
@@ -387,7 +389,7 @@ public class YlAccessibilityService extends AccessibilityService {
 
             CharSequence label = (text != null && text.length() > 0) ? text : desc;
             BotCore.Kind kind = BotCore.classify(label);
-            if (navigationCheck && kind != BotCore.Kind.IN_ROOM) continue;
+            if ((navigationCheck || checkingShare) && kind != BotCore.Kind.IN_ROOM) continue;
 
             // 普通福袋面板标记(原生节点): 标题"福袋"/参与条件/发送评论/去发表评论
             if (label != null) {
@@ -401,7 +403,7 @@ public class YlAccessibilityService extends AccessibilityService {
                 }
                 // 房间左上角出现非目标图标(红包/券): 把其矩形加入屏蔽表, 结构识别只避开这些区域
                 // (同排其他空白图标仍可能是福袋, 不能整排禁用)
-                if (lv.equals("红包") || lv.contains("消费券") || lv.contains("优惠券")) {
+                if (lv.equals("红包") || lv.contains("消费券") || lv.contains("优惠券") || BotCore.isLivePromotionText(lv)) {
                     android.graphics.Rect br = new android.graphics.Rect();
                     n.getBoundsInScreen(br);
                     if (br.width() > 0 && br.height() > 0) {
@@ -411,7 +413,7 @@ public class YlAccessibilityService extends AccessibilityService {
                 }
                 // 发送按钮: 需在面板上下文/自动发送窗口内才处理(避免误发普通评论)
                 // 只取屏幕下半区且边界有效的节点(上半区的同名节点是多窗口重影)
-                if (lv.equals("发送") && sendNode == null && (viewId == null || !viewId.endsWith(":id/l-c"))) {
+                if (lv.equals("发送") && sendNode == null && !DouyinShareSheet.isSendAction(viewId)) {
                     android.graphics.Rect sr = new android.graphics.Rect();
                     n.getBoundsInScreen(sr);
                     if (sr.width() > 0 && sr.height() > 0 && sr.centerY() > scrH * 0.55f) sendNode = n;
@@ -462,22 +464,13 @@ public class YlAccessibilityService extends AccessibilityService {
                     n.getBoundsInScreen(gRect);
                     if (gRect.width() <= 0 || gRect.height() <= 0) break;
                     fudaiSeen = true;
-                    int done = bot.grabCountOf(room);
-                    if (done >= bot.cfg.sameRoomGrabLimit) {
-                        if (bot.canAct("limitlog", 5000)) {
-                            bot.skipped++;
-                            bot.log("[room] 达到同房上限(" + bot.cfg.sameRoomGrabLimit + "), 跳过[" + label + "]");
-                        }
-                        break;
-                    }
                     if (!bot.canAct("grabclick:" + room, 3000)) break;
                     final AccessibilityNodeInfo target = n;
                     final String what = label.toString();
                     // 普通福袋: 点"发表评论"后会出现"发送"按钮, 打开 30 秒自动发送窗口
                     if (what.contains("发表评论")) awaitSendUntilTs = System.currentTimeMillis() + 30000L;
                     bot.scheduleClick(what, bot.humanTapDelayMs(), () -> click(target, () -> {
-                        bot.addGrab(room);
-                        bot.grabs++;
+                        bot.recordGrab();
                         bot.log("[room] >> 已点击[" + what + "] (真实无障碍点击)");
                     }));
                     break;
@@ -541,17 +534,34 @@ public class YlAccessibilityService extends AccessibilityService {
         }
 
         if (anchorSeen && topRoot && (!hostOnScreen.isEmpty() || inLiveContext)) {
-            if (!hostOnScreen.isEmpty()) currentHost = hostOnScreen;
+            if (!hostOnScreen.isEmpty()) {
+                CompletedGroupRound completed = completedGroupRound;
+                if (completed != null && completed.room.isEmpty()
+                        && completed.pkg.contentEquals(root.getPackageName())
+                        && System.currentTimeMillis() < completed.resolveHostUntil) {
+                    completedGroupRound = new CompletedGroupRound(hostOnScreen, completed.pkg, completed.deadline, 0);
+                }
+                currentHost = hostOnScreen;
+            }
             if (roomRecovery.sawLive(session, root.getPackageName().toString(), window, hostOnScreen,
                     SystemClock.elapsedRealtime())) bot.log("[room] 已确认回到直播间「" + hostOnScreen + "」");
         }
         if (navigationCheck) return;
 
+        if (checkingShare) {
+            if (topRoot && anchorSeen && groupEntry != null && groupShare == share && !share.reopenedPanel
+                    && share.room.equals(currentHost.isEmpty() ? room : currentHost)
+                    && share.pkg.contentEquals(root.getPackageName()) && System.currentTimeMillis() < share.expiresAt) {
+                share.reopenedPanel = openGroupBuyPanel(bot, groupEntry, share.room, true);
+            }
+            return;
+        }
+
         if (anchorSeen && !fudaiPanelSeen) {
             if (groupEntry != null && bot.cfg.grabNormal && bot.cfg.ocrEnabled
                     && android.os.Build.VERSION.SDK_INT >= 30) {
-                openGroupBuyPanel(bot, groupEntry, currentHost.isEmpty() ? room : currentHost);
-            } else if (regularEntry != null && bot.grabCountOf(room) < bot.cfg.sameRoomGrabLimit
+                openGroupBuyPanel(bot, groupEntry, currentHost.isEmpty() ? room : currentHost, false);
+            } else if (regularEntry != null
                     && bot.canAct("panelopen:" + room, Math.max(10, bot.cfg.openIntervalSec) * 1000L)) {
                 final AccessibilityNodeInfo target = regularEntry;
                 final String what = regularLabel;
@@ -572,8 +582,7 @@ public class YlAccessibilityService extends AccessibilityService {
             awaitSendUntilTs = 0;
             bot.log("[room] 普通福袋 -> 点击[发送]完成任务评论");
             click(target, () -> {
-                bot.addGrab(room);
-                bot.grabs++;
+                bot.recordGrab();
                 closePanelAfterTs = System.currentTimeMillis() + 3000; // 参与完成, 3 秒后收起面板
                 bot.log("[room] >> 已发送评论(参与完成)");
             });
@@ -591,43 +600,39 @@ public class YlAccessibilityService extends AccessibilityService {
         if (anchorSeen && !fudaiSeen && bot.cfg.structDetect
                 && bot.canAct("structscan", 12000)) {
             AccessibilityNodeInfo sf = findStructFudai(root, blockedRects);
-            if (sf != null) {
-                int done = bot.grabCountOf(room);
-                if (done < bot.cfg.sameRoomGrabLimit
-                        && bot.canAct("panelopen:" + room, Math.max(10, bot.cfg.openIntervalSec) * 1000L)) {
-                    final String pos;
-                    android.graphics.Rect rr = new android.graphics.Rect();
-                    sf.getBoundsInScreen(rr);
-                    pos = rr.centerX() + "," + rr.centerY();
-                    bot.log("[room] 结构识别到无文本福袋入口(" + pos + "), 计划手势点击");
-                    bot.scheduleClick("福袋图标", bot.humanTapDelayMs(), () -> {
-                        try {
-                            bot.log("[dbg] 福袋图标点击任务执行");
-                            // 点击时刻重新抓取窗口根节点(旧节点在延时后已失效)
-                            for (AccessibilityNodeInfo r2 : targetRoots(bot)) {
-                                if (r2.getWindowId() != window || !isTargetActive(bot, window)) continue;
-                                AccessibilityNodeInfo fresh = findStructFudai(r2, blockedRects);
-                                if (fresh == null) continue;
-                                android.graphics.Rect fr = new android.graphics.Rect();
-                                fresh.getBoundsInScreen(fr);
-                                if (gestureTap(fr.centerX(), fr.centerY())) {
-                                    panelOpenedByBot = true;
-                                    lastTappedIconKey = iconKey(fr.centerX(), fr.centerY());
-                                    lastStructKey = lastTappedIconKey;
-                                    lastStructTapTs = System.currentTimeMillis();
-                                    lastStructSawPanel = false;
-                                    bot.log("[room] >> 手势点击福袋图标(" + fr.centerX() + "," + fr.centerY() + ")");
-                                } else {
-                                    bot.log("[room] 手势点击失败");
-                                }
-                                return;
+            if (sf != null && bot.canAct("panelopen:" + room, Math.max(10, bot.cfg.openIntervalSec) * 1000L)) {
+                final String pos;
+                android.graphics.Rect rr = new android.graphics.Rect();
+                sf.getBoundsInScreen(rr);
+                pos = rr.centerX() + "," + rr.centerY();
+                bot.log("[room] 结构识别到无文本福袋入口(" + pos + "), 计划手势点击");
+                bot.scheduleClick("福袋图标", bot.humanTapDelayMs(), () -> {
+                    try {
+                        bot.log("[dbg] 福袋图标点击任务执行");
+                        // 点击时刻重新抓取窗口根节点(旧节点在延时后已失效)
+                        for (AccessibilityNodeInfo r2 : targetRoots(bot)) {
+                            if (r2.getWindowId() != window || !isTargetActive(bot, window)) continue;
+                            AccessibilityNodeInfo fresh = findStructFudai(r2, blockedRects);
+                            if (fresh == null) continue;
+                            android.graphics.Rect fr = new android.graphics.Rect();
+                            fresh.getBoundsInScreen(fr);
+                            if (gestureTap(fr.centerX(), fr.centerY())) {
+                                panelOpenedByBot = true;
+                                lastTappedIconKey = iconKey(fr.centerX(), fr.centerY());
+                                lastStructKey = lastTappedIconKey;
+                                lastStructTapTs = System.currentTimeMillis();
+                                lastStructSawPanel = false;
+                                bot.log("[room] >> 手势点击福袋图标(" + fr.centerX() + "," + fr.centerY() + ")");
+                            } else {
+                                bot.log("[room] 手势点击失败");
                             }
-                            bot.log("[room] 点击时福袋图标已消失");
-                        } catch (Throwable t) {
-                            bot.log("[room] 结构点击异常: " + t.getClass().getSimpleName());
+                            return;
                         }
-                    });
-                }
+                        bot.log("[room] 点击时福袋图标已消失");
+                    } catch (Throwable t) {
+                        bot.log("[room] 结构点击异常: " + t.getClass().getSimpleName());
+                    }
+                });
             }
         }
 
@@ -692,11 +697,11 @@ public class YlAccessibilityService extends AccessibilityService {
                 && box.top >= screen.top + screen.height() * .16f && box.top <= screen.top + screen.height() * .67f;
     }
 
-    private boolean handleMonthlyPaymentCoupon(BotCore bot, AccessibilityNodeInfo root, long session) {
-        String backdropId = root.getPackageName() + ":id/bgm";
-        List<AccessibilityNodeInfo> backdrops = root.findAccessibilityNodeInfosByViewId(backdropId);
+    private boolean handleLivePromotionPanel(BotCore bot, AccessibilityNodeInfo root, long session, String room) {
+        String id = root.getPackageName() + ":id/";
+        List<AccessibilityNodeInfo> backdrops = new java.util.ArrayList<>(root.findAccessibilityNodeInfosByViewId(id + "bf1"));
+        backdrops.addAll(root.findAccessibilityNodeInfosByViewId(id + "bgm"));
         if (backdrops.isEmpty()) return false;
-
         Rect screen = new Rect();
         root.getBoundsInScreen(screen);
         if (screen.isEmpty()) return false;
@@ -704,28 +709,38 @@ public class YlAccessibilityService extends AccessibilityService {
             if (!isBackdrop(backdrop, screen)) continue;
             AccessibilityNodeInfo overlay = backdrop.getParent();
             if (overlay == null) continue;
-            AccessibilityNodeInfo page = findMonthlyPaymentPage(overlay, screen);
+            AccessibilityNodeInfo page = findLivePromotionPage(overlay, screen);
             if (page == null) continue;
 
             int window = root.getWindowId();
             if (bot.runSession() != session || !isTargetActive(bot, window)) return false;
             if (backdrop.refresh() && isBackdrop(backdrop, screen)
-                    && page.refresh() && isMonthlyPaymentPage(page, screen)
-                    && bot.canAct("couponback:" + window, 8000) && performGlobalAction(GLOBAL_ACTION_BACK)) {
-                bot.log("[room] 已识别抖音月付领券弹层，执行返回直播间");
+                    && page.refresh() && isLivePromotionPage(page, screen)
+                    && bot.runSession() == session && isTargetActive(bot, window)
+                    && bot.canAct("couponback:" + window, 8000)) {
+                String title = page.getText().toString();
+                boolean closed = title.trim().equals("抖音月付") ? performGlobalAction(GLOBAL_ACTION_BACK)
+                        : backdrop.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                if (!closed) return true;
+                if (groupEntryPendingUntilTs > System.currentTimeMillis() || panelOpenedByBot) {
+                    bot.clearCooldown("panelopen:" + room);
+                }
+                groupEntryPendingUntilTs = 0;
+                panelOpenedByBot = false;
+                bot.log("[room] 已关闭直播活动弹层「" + title + "」，恢复直播间检测");
             }
             return true;
         }
         return false;
     }
 
-    private static AccessibilityNodeInfo findMonthlyPaymentPage(AccessibilityNodeInfo overlay, Rect screen) {
+    private static AccessibilityNodeInfo findLivePromotionPage(AccessibilityNodeInfo overlay, Rect screen) {
         java.util.ArrayDeque<AccessibilityNodeInfo> queue = new java.util.ArrayDeque<>();
         queue.add(overlay);
         int visited = 0;
         while (!queue.isEmpty() && visited++ < 64) {
             AccessibilityNodeInfo node = queue.removeFirst();
-            if (isMonthlyPaymentPage(node, screen)) return node;
+            if (isLivePromotionPage(node, screen)) return node;
             for (int i = 0; i < node.getChildCount(); i++) {
                 AccessibilityNodeInfo child = node.getChild(i);
                 if (child != null) queue.add(child);
@@ -734,15 +749,23 @@ public class YlAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    private static boolean isMonthlyPaymentPage(AccessibilityNodeInfo node, Rect screen) {
+    private static boolean isLivePromotionPage(AccessibilityNodeInfo node, Rect screen) {
         CharSequence type = node.getClassName();
         CharSequence title = node.getText();
         if (!node.isVisibleToUser() || type == null || !"android.webkit.WebView".contentEquals(type)
-                || title == null || !"抖音月付".contentEquals(title)) return false;
+                || title == null || !isLivePromotionTitle(title.toString().trim())) return false;
         Rect box = new Rect();
         node.getBoundsInScreen(box);
         return box.width() >= screen.width() * .85f && box.height() >= screen.height() * .35f
-                && box.top >= screen.top + screen.height() * .15f && box.bottom >= screen.bottom - screen.height() * .1f;
+                && box.top >= screen.top + screen.height() * .15f && box.top <= screen.top + screen.height() * .60f
+                && box.bottom >= screen.bottom - screen.height() * .1f;
+    }
+
+    private static boolean isLivePromotionTitle(String title) {
+        if (title.equals("抖音月付") || title.equals("领券中心")) return true;
+        if (title.contains("福袋") || title.contains("中奖") || title.contains("支付") || title.contains("订单")) return false;
+        return BotCore.isLivePromotionText(title) || title.endsWith("优惠券") || title.endsWith("消费券")
+                || title.endsWith("领券") || (title.startsWith("抖音生活") && (title.endsWith("季") || title.endsWith("节")));
     }
 
     private static boolean isBackdrop(AccessibilityNodeInfo node, Rect screen) {
@@ -760,8 +783,23 @@ public class YlAccessibilityService extends AccessibilityService {
     private final EnumSet<GroupBuyPanel.Stage> groupActions = EnumSet.noneOf(GroupBuyPanel.Stage.class);
     private GroupBuyPanel.Stage groupLastStage = GroupBuyPanel.Stage.UNKNOWN;
     private boolean groupConfirmed;
+    private volatile CompletedGroupRound completedGroupRound;
     private volatile GroupShareAttempt groupShare;
     private volatile GroupShareAttempt lastShareSubmission;
+
+    private static final class CompletedGroupRound {
+        final String room;
+        final String pkg;
+        final long deadline;
+        final long resolveHostUntil;
+
+        CompletedGroupRound(String room, String pkg, long deadline, long resolveHostUntil) {
+            this.room = room;
+            this.pkg = pkg;
+            this.deadline = deadline;
+            this.resolveHostUntil = resolveHostUntil;
+        }
+    }
 
     private static final class GroupShareAttempt {
         final long session;
@@ -771,6 +809,7 @@ public class YlAccessibilityService extends AccessibilityService {
         final String recipient;
         volatile long expiresAt;
         volatile boolean submitted;
+        boolean reopenedPanel;
         int selectionAttempts;
         boolean sawSheet;
         int sheetWindow = -1;
@@ -805,11 +844,12 @@ public class YlAccessibilityService extends AccessibilityService {
             return true;
         }
         attempt.nextProbe = now + 450;
-        if (attempt.submitted) {
-            maybeOcrH5Dialog(attempt.room, false, false, window, 0);
-            return true;
-        }
         DouyinShareSheet sheet = DouyinShareSheet.read(root, attempt.pkg, attempt.recipient);
+        if (attempt.submitted) {
+            if (sheet != null) return true;
+            maybeOcrH5Dialog(attempt.room, false, false, window, 0);
+            return false;
+        }
         if (sheet == null) {
             if (attempt.sawSheet && groupShare == attempt) {
                 groupShare = null;
@@ -861,23 +901,30 @@ public class YlAccessibilityService extends AccessibilityService {
         return now < groupEntryPendingUntilTs || (lastGroupPanelSeenTs > 0 && now - lastGroupPanelSeenTs < 4500);
     }
 
-    private void openGroupBuyPanel(BotCore bot, AccessibilityNodeInfo node, String room) {
-        if (!node.refresh() || !node.isVisibleToUser()) return;
+    private boolean openGroupBuyPanel(BotCore bot, AccessibilityNodeInfo node, String room, boolean checkingShare) {
+        if (!node.refresh() || !node.isVisibleToUser()) return false;
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
         CharSequence desc = node.getContentDescription();
+        CompletedGroupRound completed = completedGroupRound;
         if (desc == null || !GroupBuyPanel.ENTRY.contentEquals(desc) || bounds.isEmpty()
                 || !isTargetActive(bot, node.getWindowId())
-                || bot.grabCountOf(room) >= bot.cfg.sameRoomGrabLimit
-                || !bot.canAct("panelopen:" + room, Math.max(10, bot.cfg.openIntervalSec) * 1000L)) return;
-        // 这一入口的父容器 ACTION_CLICK 会返回 true，但只有触摸事件会打开面板。
-        groupEntryPendingUntilTs = System.currentTimeMillis() + 6500L;
-        if (gestureTap(bounds.centerX(), bounds.centerY())) {
-            bot.log("[room] 已触摸团购福袋入口，等待面板确认");
-            maybeOcrH5Dialog(room, false, false, node.getWindowId(), 0);
-        } else {
-            groupEntryPendingUntilTs = 0;
+                || (completed != null && completed.room.equals(room) && completed.pkg.contentEquals(node.getPackageName())
+                && System.currentTimeMillis() < completed.deadline)
+                || (!checkingShare && !bot.canAct("panelopen:" + room, Math.max(10, bot.cfg.openIntervalSec) * 1000L))) {
+            return false;
         }
+        // 这一入口的父容器 ACTION_CLICK 会返回 true，但只有触摸事件会打开面板。
+        // 部分手机的侧边栏会挡住左侧图标中心，优先触摸图标内部靠右的位置。
+        int tapX = bounds.right - Math.max(1, bounds.width() / 6);
+        groupEntryPendingUntilTs = System.currentTimeMillis() + 6500L;
+        if (gestureTap(tapX, bounds.centerY())) {
+            bot.log(checkingShare ? "[share] 已重新打开团购福袋，检查任务状态" : "[room] 已触摸团购福袋入口，等待面板确认");
+            maybeOcrH5Dialog(room, false, false, node.getWindowId(), 0);
+            return true;
+        }
+        groupEntryPendingUntilTs = 0;
+        return false;
     }
 
     private boolean isTargetActive(BotCore bot, int windowId) {
@@ -899,11 +946,9 @@ public class YlAccessibilityService extends AccessibilityService {
         GroupShareAttempt attempt = groupShare;
         if (attempt != null && attempt.submitted) {
             if (!sameRound || !attempt.room.equals(room)) return;
-            if (panel.shareAchieved || panel.stage == GroupBuyPanel.Stage.PARTICIPATED) {
+            if (panel.shareAchieved || panel.status == GroupBuyPanel.Stage.PARTICIPATED) {
                 groupShare = null;
                 bot.log("[share] 抖音已确认分享任务达成");
-            } else {
-                return;
             }
         }
         if (!sameRound && deadline > 0) {
@@ -913,54 +958,83 @@ public class YlAccessibilityService extends AccessibilityService {
             groupLastStage = GroupBuyPanel.Stage.UNKNOWN;
             groupConfirmed = false;
         }
-        if (panel.stage != GroupBuyPanel.Stage.UNKNOWN && panel.stage != groupLastStage) {
-            groupLastStage = panel.stage;
-            switch (panel.stage) {
+        GroupShareAttempt previousShare = lastShareSubmission;
+        boolean alreadyShared = previousShare != null && previousShare.room.equals(room)
+                && now < previousShare.drawDeadline + 1500;
+        boolean hasRecipient = !bot.cfg.shareRecipient.isEmpty();
+        GroupBuyPanel.Stage action = panel.nextAction(groupActions, hasRecipient && groupShare == null && !alreadyShared);
+        GroupBuyPanel.Stage visibleStage = panel.status;
+        if (visibleStage == GroupBuyPanel.Stage.UNKNOWN) {
+            visibleStage = action != GroupBuyPanel.Stage.UNKNOWN
+                    ? action : panel.nextAction(Collections.emptySet(), true);
+        }
+        if (visibleStage != GroupBuyPanel.Stage.UNKNOWN && visibleStage != groupLastStage) {
+            groupLastStage = visibleStage;
+            switch (visibleStage) {
                 case COMMENT: bot.log("[ocr] 团购福袋面板已确认，待发送任务评论"); break;
-                case START_WATCH: bot.log("[ocr] 团购福袋评论任务完成，待开始观看直播任务"); break;
+                case START_WATCH: bot.log("[ocr] 团购福袋待开始观看直播任务"); break;
                 case WATCHING: bot.log("[ocr] 团购福袋观看任务进行中，请留在当前直播间"); break;
                 case SHARE: bot.log("[ocr] 团购福袋需要分享直播间"); break;
                 case PARTICIPATED: bot.log("[ocr] 团购福袋已参与抽奖，等待开奖"); break;
                 default: break;
             }
         }
-        if (panel.stage == GroupBuyPanel.Stage.PARTICIPATED) {
+        if (panel.status == GroupBuyPanel.Stage.PARTICIPATED) {
             if (room.equals(groupRoundRoom)) {
-                if (!groupConfirmed && !groupActions.isEmpty()) bot.recordConfirmedGrab(room);
+                if (!groupConfirmed && !groupActions.isEmpty()) bot.recordGrab();
                 groupConfirmed = true;
             }
+            long nextDraw = room.equals(groupRoundRoom) ? groupRoundDeadlineTs : deadline;
+            closeParticipatedGroupPanel(bot, window, session, now, nextDraw);
             return;
         }
-        if ((panel.stage != GroupBuyPanel.Stage.COMMENT && panel.stage != GroupBuyPanel.Stage.START_WATCH
-                && panel.stage != GroupBuyPanel.Stage.SHARE)
-                || groupConfirmed || groupRoundDeadlineTs <= now || !room.equals(groupRoundRoom)
-                || groupActions.contains(panel.stage)
-                || bot.grabCountOf(room) >= bot.cfg.sameRoomGrabLimit || !isTargetActive(bot, window)) return;
-        if (panel.requiresShare && !panel.shareAchieved && bot.cfg.shareRecipient.isEmpty()) {
-            if (bot.canAct("share-config:" + room, 10000)) {
-                bot.log("[share] 此福袋需要分享，请先在 lucky 填写团购福袋分享联系人");
-            }
-            return;
+        if (groupConfirmed || groupRoundDeadlineTs <= now || !room.equals(groupRoundRoom)
+                || !isTargetActive(bot, window)) return;
+        if (panel.requiresShare && !panel.shareAchieved && !hasRecipient && bot.canAct("share-config:" + room, 10000)) {
+            bot.log("[share] 此福袋需要分享，请在 lucky 填写团购福袋分享联系人");
         }
-        if (panel.stage == GroupBuyPanel.Stage.SHARE) {
-            GroupShareAttempt previousShare = lastShareSubmission;
-            if (panel.shareAchieved || groupShare != null || (previousShare != null
-                    && previousShare.room.equals(room) && now < previousShare.drawDeadline + 1500)) return;
+        Rect button = panel.buttonFor(action);
+        if (button == null) return;
+        if (action == GroupBuyPanel.Stage.SHARE) {
             AccessibilityNodeInfo root = getRootInActiveWindow();
             if (root == null || root.getWindowId() != window || root.getPackageName() == null) return;
             String pkg = root.getPackageName().toString();
             groupShare = new GroupShareAttempt(session, groupRoundDeadlineTs, room, pkg, bot.cfg.shareRecipient, now);
-            if (gestureTap(panel.button.centerX(), panel.button.centerY())) {
-                groupActions.add(panel.stage);
+            if (gestureTap(button.centerX(), button.centerY())) {
+                groupActions.add(action);
                 bot.log("[share] 已点击福袋里的「分享直播间 参与抽奖」");
             } else {
                 groupShare = null;
             }
             return;
         }
-        if (gestureTap(panel.button.centerX(), panel.button.centerY())) {
-            groupActions.add(panel.stage);
+        if (gestureTap(button.centerX(), button.centerY())) {
+            groupActions.add(action);
             bot.log("[ocr] 团购福袋已触摸按钮，等待任务状态更新");
+        }
+    }
+
+    private void closeParticipatedGroupPanel(BotCore bot, int window, long session, long now, long drawDeadline) {
+        if (bot.runSession() != session || !isTargetActive(bot, window)) return;
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null || root.getWindowId() != window || root.getPackageName() == null) return;
+        String pkg = root.getPackageName().toString();
+        List<AccessibilityNodeInfo> backdrops = root.findAccessibilityNodeInfosByViewId(pkg + ":id/bf1");
+        if (backdrops.size() != 1) return;
+        AccessibilityNodeInfo backdrop = backdrops.get(0);
+        Rect screen = new Rect();
+        root.getBoundsInScreen(screen);
+        if (!screen.isEmpty() && backdrop.refresh() && isBackdrop(backdrop, screen)
+                && bot.runSession() == session && isTargetActive(bot, window)
+                && bot.canAct("group-panel-close:" + window, 3000)
+                && backdrop.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            if (drawDeadline > now) {
+                String host = currentHost;
+                // 监听启动时可能已经打开面板，回到直播画面后才能读到主播名。
+                completedGroupRound = new CompletedGroupRound(host, pkg, drawDeadline, host.isEmpty() ? now + 5000 : 0);
+            }
+            lastGroupPanelSeenTs = 0;
+            bot.log("[room] 已收起参与成功的团购福袋面板，留在直播间等待开奖");
         }
     }
 
@@ -1229,8 +1303,7 @@ public class YlAccessibilityService extends AccessibilityService {
                         int x = tapBox.centerX();
                         int y = tapBox.centerY();
                         if (gestureTap(x, y)) {
-                            bot.addGrab(room);
-                            bot.grabs++;
+                            bot.recordGrab();
                             bot.log("[ocr] 命中[" + tapText + "] -> 手势点击(" + x + "," + y + ")");
                         } else {
                             bot.log("[ocr] 手势点击失败: " + tapText);

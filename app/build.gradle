@@ -10,8 +10,8 @@ android {
         applicationId "com.yllite.app"
         minSdk 24
         targetSdk 34
-        versionCode 11
-        versionName "3.2.6"
+        versionCode 12
+        versionName "3.2.7"
         multiDexEnabled true
     }
 

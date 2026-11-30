@@ -99,7 +99,6 @@ public class MainActivity extends Activity {
             try {
                 JSONObject j = new JSONObject(configJson);
                 c.targetPkg = j.optString("targetPkg", "any");
-                c.sameRoomGrabLimit = Math.max(1, Math.min(99, j.optInt("sameRoomGrabLimit", 10)));
                 c.grabNormal = j.optBoolean("grabNormal", true);
                 c.grabSuper = j.optBoolean("grabSuper", true);
                 c.grabHb = j.optBoolean("grabHb", true);
@@ -116,7 +115,7 @@ public class MainActivity extends Activity {
             bot.resetStats();
             bot.setRunning(true);
             bot.log("[bot] 真机模式启动: 目标=" + describeTarget(c.targetPkg)
-                    + " 同房上限=" + c.sameRoomGrabLimit + " 速度=" + c.speed + "x");
+                    + " 速度=" + c.speed + "x");
         }
 
         @JavascriptInterface
@@ -146,7 +145,6 @@ public class MainActivity extends Activity {
                 o.put("grabs", bot.grabs);
                 o.put("popups", bot.popups);
                 o.put("engaged", bot.engaged);
-                o.put("skipped", bot.skipped);
                 JSONArray logs = new JSONArray();
                 String[] lines = bot.logsText().split("\n");
                 for (int i = Math.max(0, lines.length - 40); i < lines.length; i++) logs.put(lines[i]);

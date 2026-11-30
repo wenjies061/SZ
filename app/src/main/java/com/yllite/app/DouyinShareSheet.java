@@ -6,6 +6,30 @@ import android.view.accessibility.AccessibilityNodeInfo;
 /** 团购福袋任务打开的抖音私信分享面板。 */
 final class DouyinShareSheet {
     private static final String SELECTED = "已选中,";
+
+    private enum Layout {
+        LEGACY("mbl", "v6m", "b_1", "sey", "l-c", "swc", null),
+        AVATAR_CHECKMARK("l-q", "v6i", "b=y", "sev", "l9h", "srv", "lay");
+
+        final String header;
+        final String row;
+        final String card;
+        final String label;
+        final String send;
+        final String draft;
+        final String checkmark;
+
+        Layout(String header, String row, String card, String label, String send, String draft, String checkmark) {
+            this.header = header;
+            this.row = row;
+            this.card = card;
+            this.label = label;
+            this.send = send;
+            this.draft = draft;
+            this.checkmark = checkmark;
+        }
+    }
+
     private final AccessibilityNodeInfo recipient;
     private final AccessibilityNodeInfo send;
     private final int matches;
@@ -25,35 +49,50 @@ final class DouyinShareSheet {
 
     static DouyinShareSheet read(AccessibilityNodeInfo root, String pkg, String name) {
         String id = pkg + ":id/";
-        AccessibilityNodeInfo header = uniqueVisible(root, id + "mbl");
-        AccessibilityNodeInfo row = uniqueVisible(root, id + "v6m");
-        if (header == null || row == null || !textOf(header).equals("分享给")) return null;
+        for (Layout layout : Layout.values()) {
+            AccessibilityNodeInfo header = uniqueVisible(root, id + layout.header);
+            if (header == null || !textOf(header).equals("分享给")) continue;
+            AccessibilityNodeInfo row = uniqueVisible(root, id + layout.row);
+            if (row != null) return readRecipients(root, row, id, layout, name);
+        }
+        return null;
+    }
 
+    private static DouyinShareSheet readRecipients(AccessibilityNodeInfo root, AccessibilityNodeInfo row,
+                                                   String id, Layout layout, String name) {
         AccessibilityNodeInfo recipient = null;
         int matches = 0;
         int selected = 0;
         boolean recipientSelected = false;
-        for (AccessibilityNodeInfo card : row.findAccessibilityNodeInfosByViewId(id + "b_1")) {
+        for (AccessibilityNodeInfo card : row.findAccessibilityNodeInfosByViewId(id + layout.card)) {
             CharSequence desc = card.getContentDescription();
-            if (desc == null) continue;
-            String state = desc.toString().trim();
-            boolean checked = state.startsWith(SELECTED) || state.startsWith("已选中，");
-            if (checked) selected++;
-            String cardName = checked ? state.substring(SELECTED.length()) : state.replaceFirst("[,，]$", "");
-            AccessibilityNodeInfo label = uniqueVisible(card, id + "sey");
+            String state = desc == null ? "" : desc.toString().trim();
+            boolean announced = state.startsWith(SELECTED) || state.startsWith("已选中，");
+            AccessibilityNodeInfo checkmark = layout.checkmark == null ? null : uniqueVisible(card, id + layout.checkmark);
+            if (announced || checkmark != null) selected++;
+            String cardName = announced ? state.substring(SELECTED.length()) : state.replaceFirst("[,，]$", "");
+            AccessibilityNodeInfo label = uniqueVisible(card, id + layout.label);
             if (card.isVisibleToUser() && card.isEnabled() && label != null
                     && name.equals(normalizeRecipient(textOf(label)))
                     && name.equals(normalizeRecipient(cardName))) {
                 matches++;
                 recipient = uniqueVisible(card, id + "amd");
-                recipientSelected = checked;
+                recipientSelected = announced || checkmark != null;
             }
         }
-        AccessibilityNodeInfo send = uniqueVisible(root, id + "l-c");
-        AccessibilityNodeInfo draft = uniqueVisible(root, id + "swc");
+        AccessibilityNodeInfo send = uniqueVisible(root, id + layout.send);
+        AccessibilityNodeInfo draft = uniqueVisible(root, id + layout.draft);
         boolean emptyDraft = draft != null && !draft.isFocused()
                 && (textOf(draft).isEmpty() || textOf(draft).equals("分享此刻的想法"));
         return new DouyinShareSheet(recipient, send, matches, selected, recipientSelected, emptyDraft);
+    }
+
+    static boolean isSendAction(String viewId) {
+        if (viewId == null) return false;
+        for (Layout layout : Layout.values()) {
+            if (viewId.endsWith(":id/" + layout.send)) return true;
+        }
+        return false;
     }
 
     boolean hasUniqueRecipient() { return matches == 1; }

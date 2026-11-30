@@ -18,7 +18,6 @@ public final class BotCore {
 
     public static class Config {
         public String targetPkg = "any";      // any: 抖音+极速版 | dy: 仅抖音 | lite: 仅极速版
-        public int sameRoomGrabLimit = 10;    // 同一主播直播间累计参与上限(仅统计真实参与动作)
         public boolean grabNormal = true;     // 普通福袋
         public boolean grabSuper = true;      // 超级福袋
         public boolean grabHb = true;         // 直播红包
@@ -49,8 +48,7 @@ public final class BotCore {
     public volatile Config cfg = new Config();
 
     public volatile int grabs = 0;
-    public volatile int popups = 0, engaged = 0, skipped = 0;
-    public final Map<String, Integer> grabCount = new HashMap<>();
+    public volatile int popups = 0, engaged = 0;
     private final ArrayDeque<String> logs = new ArrayDeque<>();
     private final Map<String, Long> cooldown = new HashMap<>();
 
@@ -73,6 +71,8 @@ public final class BotCore {
         return true;
     }
 
+    synchronized void clearCooldown(String key) { cooldown.remove(key); }
+
     public synchronized void log(String line) {
         logs.addLast("[" + new java.text.SimpleDateFormat("HH:mm:ss").format(new java.util.Date()) + "] " + line);
         while (logs.size() > 300) logs.removeFirst();
@@ -85,22 +85,14 @@ public final class BotCore {
         return sb.toString();
     }
 
-    public synchronized int grabCountOf(String room) {
-        Integer n = grabCount.get(room);
-        return n == null ? 0 : n;
-    }
-    public synchronized void addGrab(String room) { grabCount.put(room, grabCountOf(room) + 1); }
-
-    public synchronized void recordConfirmedGrab(String room) {
-        addGrab(room);
+    synchronized void recordGrab() {
         grabs++;
     }
 
-    /** 启动时重置计数(统计+同房上限), 由控制台"开始"触发。 */
+    /** 控制台开始监听时重置运行统计和冷却记录。 */
     public synchronized void resetStats() {
-        grabCount.clear();
         cooldown.clear();
-        grabs = 0; popups = 0; engaged = 0; skipped = 0;
+        grabs = 0; popups = 0; engaged = 0;
     }
 
     /** 目标包名过滤: any 匹配抖音/极速版及其衍生包名(前缀 com.ss.android.ugc.aweme)。 */
@@ -148,6 +140,7 @@ public final class BotCore {
         if (s == null) return Kind.NOISE;
         String v = s.toString().trim();
         if (v.isEmpty()) return Kind.NOISE;
+        if (isLivePromotionText(v)) return Kind.NOISE;
 
         // 登录墙: 未登录时点福袋只会跳登录页, 识别后不再反复尝试
         if (v.contains("验证并登录") || v.contains("登录发现更多精彩")) return Kind.LOGIN_WALL;
@@ -193,6 +186,12 @@ public final class BotCore {
         if (v.contains("说点什么") || v.contains("聊一聊") || v.contains("在线观众")) return Kind.IN_ROOM;
 
         return Kind.NOISE;
+    }
+
+    static boolean isLivePromotionText(String text) {
+        return (text.contains("团购红包")
+                && (text.contains("最高") || text.contains("领取") || text.contains("大派送")))
+                || (text.contains("刮") && text.contains("券"));
     }
 
     /** 解析福袋倒计时文案为剩余秒数; 支持 "4分1秒"/"18:57"/"59秒"; 解析失败返回 -1。 */

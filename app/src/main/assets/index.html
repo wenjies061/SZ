@@ -70,7 +70,7 @@
   .notice { color: var(--warning); font-size: 12px; margin-top: 10px; }
 
   .metrics {
-    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 12px 0 0; padding: 13px 5px;
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 12px 0 0; padding: 13px 5px;
     border: 1px solid var(--edge); border-radius: 15px; background: var(--surface);
   }
   .metrics > div { min-width: 0; text-align: center; }
@@ -181,7 +181,6 @@
     <div><dt>参与操作</dt><dd id="grabCount">0</dd></div>
     <div><dt>领取操作</dt><dd id="popupCount">0</dd></div>
     <div><dt>互动操作</dt><dd id="engageCount">0</dd></div>
-    <div><dt>达上限跳过</dt><dd id="skipCount">0</dd></div>
   </dl>
 
   <div class="workspace">
@@ -205,12 +204,8 @@
           </div>
         </fieldset>
         <details id="advanced">
-          <summary>识别与限额</summary>
+          <summary>识别与频率</summary>
           <div class="advanced">
-            <div class="setting-row">
-              <label for="roomLimit">单直播间参与上限</label>
-              <span class="unit"><input class="field" id="roomLimit" type="number" value="10" min="1" max="99" required> 次</span>
-            </div>
             <div class="setting-row">
               <label for="openSec">打开面板间隔</label>
               <span class="unit"><input class="field" id="openSec" type="number" value="60" min="10" max="600" required> 秒</span>
@@ -278,7 +273,6 @@ function showNotice(message = '') {
 function readSettings() {
   return {
     targetPkg: target.value,
-    sameRoomGrabLimit: element('roomLimit').valueAsNumber,
     openIntervalSec: element('openSec').valueAsNumber,
     grabNormal: element('tNormal').checked,
     grabSuper: element('tSuper').checked,
@@ -319,7 +313,6 @@ function renderState(next) {
   element('grabCount').textContent = next.grabs || 0;
   element('popupCount').textContent = next.popups || 0;
   element('engageCount').textContent = next.engaged || 0;
-  element('skipCount').textContent = next.skipped || 0;
   const entries = (next.logs || []).filter(entry => !entry.includes('[dbg]') && !entry.includes('[ocr] 弹窗文字'));
   const text = entries.join('\n') || '暂无运行日志';
   if (logs.textContent !== text) {
